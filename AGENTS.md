@@ -57,8 +57,12 @@ VALIDATION.md) — keep this file module-agnostic.
    `src/raw-body.js` own that contract; no component may UTF-8-transcode
    raw bytes.
 7. **Never store secrets verbatim.** `Authorization` is redacted before
-   persistence (`redactAuthorization` in `src/db.js`). Any new header stored
-   for logging must be checked for secret material first. Db-managed API
+   persistence (`redactAuthorization` in `src/db.js`: bearer → 4-char display
+   prefix — deliberate, same rationale as `DISPLAY_PREFIX_LEN`; Basic → fully
+   redacted). Any new header stored for logging must be checked for secret
+   material first. Stored headers are bounded by `sanitizeHeaders`: fixed
+   allowlist + at most 20 extra `x-*` headers, values truncated at 256 chars
+   (unbounded header stuffing must not balloon the JSON column). Db-managed API
    bearer tokens (`api_tokens`) are stored **hashed** (`tokenHash` =
    sha256, unique index); the plaintext exists only in the `POST /api/tokens`
    response (shown once) and the `prefix` column holds display-only first

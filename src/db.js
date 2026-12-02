@@ -93,24 +93,63 @@ function extractReplayedFromId(ctx) {
   return Number.isInteger(n) && n > 0 ? BigInt(n) : null;
 }
 
+// Storage bounds for the headers JSON column. Node caps a request's total
+// header bytes, but without these limits every call could still store ~16 KB
+// of junk (unbounded x-* names, one very long value) and balloon the table.
+const MAX_STORED_X_HEADERS = 20; // extra x-* headers beyond the allowlist
+const MAX_HEADER_VALUE_LEN = 256; // per stored value; longer values truncate
+const MAX_HEADER_ARRAY_LEN = 10; // repeated header: at most N values kept
+
+/**
+ * Which headers reach the call log: a fixed allowlist (always kept —
+ * x-signature is replay/HMAC-relevant) plus any other x-* header up to a
+ * count cap. Values are length-capped. Rule 7: nothing secret is stored
+ * verbatim — Authorization is redacted, and x-* headers are client-supplied
+ * display metadata only; treat their CONTENT as untrusted when rendering.
+ * Note (rule 7 caveat): the redacted Authorization keeps the token's first 4
+ * chars — display-only noise (same rationale as api_tokens' DISPLAY_PREFIX_LEN:
+ * 4 of 36+ chars carries no brute-force value).
+ */
 function sanitizeHeaders(headers = {}) {
   const keep = ['authorization', 'x-signature', 'content-type', 'user-agent', 'x-forwarded-for'];
   const out = {};
+  let xCount = 0;
   for (const k of Object.keys(headers)) {
     const lk = k.toLowerCase();
-    if (keep.includes(lk) || lk.startsWith('x-')) {
-      const v = headers[k];
-      // Never store whole Authorization header values verbatim; redact tokens.
-      out[lk] = lk === 'authorization' ? redactAuthorization(v) : Array.isArray(v) ? v.map(String) : String(v);
+    const allowed = keep.includes(lk) || (lk.startsWith('x-') && xCount++ < MAX_STORED_X_HEADERS);
+    if (!allowed) continue;
+    const v = headers[k];
+    if (lk === 'authorization') {
+      // Never store whole Authorization values verbatim; redact tokens.
+      out[lk] = redactAuthorization(v);
+    } else if (Array.isArray(v)) {
+      out[lk] = v.slice(0, MAX_HEADER_ARRAY_LEN).map((s) => capHeaderValue(s));
+    } else {
+      out[lk] = capHeaderValue(v);
     }
   }
   return out;
 }
 
+function capHeaderValue(v) {
+  const s = String(v);
+  if (s.length <= MAX_HEADER_VALUE_LEN) return s;
+  return `${s.slice(0, MAX_HEADER_VALUE_LEN)}…[truncated from ${s.length} chars]`;
+}
+
+/**
+ * Bearer values are reduced to `Bearer <first4>…` — enough to tell "a token
+ * was sent" (and which master vs whk_ family) without storing credential
+ * material. The 4-char prefix is a deliberate display artifact, not usable
+ * for recovery or offline brute force.
+ */
 function redactAuthorization(v) {
-  const m = String(v).match(/^Bearer\s+(\S+)$/i);
-  if (!m) return String(v);
-  return `Bearer ${m[1].slice(0, 4)}…`;
+  const s = String(v);
+  const m = s.match(/^Bearer\s+(\S+)$/i);
+  if (m) return `Bearer ${m[1].slice(0, 4)}…`;
+  // Basic carries base64 user:pass — trivially reversible, so fully redacted.
+  if (/^Basic\s+\S+$/i.test(s)) return 'Basic [redacted]';
+  return s;
 }
 
 /**
@@ -199,4 +238,9 @@ module.exports = {
   findLatestReplayOf,
   maxCallId,
   isDbUnreachable,
+  // rule 7/9 storage guards (exported for pinning tests):
+  sanitizeHeaders,
+  redactAuthorization,
+  MAX_STORED_X_HEADERS,
+  MAX_HEADER_VALUE_LEN,
 };

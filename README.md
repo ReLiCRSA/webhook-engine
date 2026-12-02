@@ -287,8 +287,10 @@ Text bodies therefore look the same in the dashboard as they always did;
 binary bodies show their base64 in the body tree.
 
 Header handling: only `authorization`, `x-signature`, `content-type`,
-`user-agent`, `x-forwarded-for` and other `x-*` headers are stored; the
-`Authorization` value is redacted (`Bearer dev-t…`), never stored verbatim.
+`user-agent`, `x-forwarded-for` and other `x-*` headers are stored (max 20
+extra `x-*`, values truncated at 256 chars so header-stuffing can't balloon
+the table). `Authorization` is redacted — bearer to a 4-char display prefix
+(`Bearer dev-t…`), Basic fully — never stored verbatim.
 
 ### Dashboard API
 
