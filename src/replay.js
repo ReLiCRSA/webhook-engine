@@ -26,6 +26,7 @@
 const http = require('node:http');
 
 const { checksum } = require('./generic-auth');
+const { storedRawBytes } = require('./raw-body');
 const { HANDLER_TIMEOUT_MS } = require('./invoke');
 
 // The invoke safety timer ends a stuck handler at HANDLER_TIMEOUT_MS; give
@@ -80,6 +81,7 @@ function buildTargetPath(call) {
  * active, and the replay provenance tag.
  */
 function buildReplayHeaders(call, { callerAuthorization, genericAuth, rawBody, callId }) {
+  const raw = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody ?? ''), 'utf8');
   const headers = {};
   const stored = call.headers && typeof call.headers === 'object' ? call.headers : {};
   for (const [name, value] of Object.entries(stored)) {
@@ -89,11 +91,11 @@ function buildReplayHeaders(call, { callerAuthorization, genericAuth, rawBody, c
   }
   if (callerAuthorization) headers['authorization'] = String(callerAuthorization);
   if (genericAuth && genericAuth.hmacActive && genericAuth.hmacSecrets.length) {
-    headers['x-signature'] = checksum(rawBody, genericAuth.hmacSecrets[0]);
+    headers['x-signature'] = checksum(raw, genericAuth.hmacSecrets[0]);
   }
   headers['x-replay'] = String(callId);
   headers['user-agent'] = `webhook-engine-replay/${callId}`;
-  if (rawBody) headers['content-length'] = String(Buffer.byteLength(rawBody, 'utf8'));
+  if (raw.length) headers['content-length'] = String(raw.length); // exact byte count
   return headers;
 }
 
@@ -162,8 +164,9 @@ async function replayCall({ callId, port, callerAuthorization, genericAuth, db, 
   const original = await db.getCallById(callId); // throws when DB unreachable
   if (!original) return { notFound: true };
 
-  const rawBody =
-    original.body && original.body.raw != null ? String(original.body.raw) : '';
+  // Exact stored bytes: base64 (rawB64) for binary bodies, UTF-8 text where
+  // the recorder guaranteed a byte-exact round-trip (see src/raw-body.js).
+  const rawBody = storedRawBytes(original.body);
   const method = String(original.method || 'GET').toUpperCase();
   const path = buildTargetPath(original);
   const headers = buildReplayHeaders(original, { callerAuthorization, genericAuth, rawBody, callId });
@@ -174,7 +177,7 @@ async function replayCall({ callId, port, callerAuthorization, genericAuth, db, 
 
   const sent = await sendReplay({ port, method, path, headers, body: rawBody });
   child.info(
-    `replayed #${callId} → ${method} ${path} answered ${sent.status} (body_in=${Buffer.byteLength(rawBody, 'utf8')})`
+    `replayed #${callId} → ${method} ${path} answered ${sent.status} (body_in=${rawBody.length})`
   );
 
   let call = null;

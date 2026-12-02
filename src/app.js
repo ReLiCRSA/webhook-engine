@@ -13,9 +13,10 @@
  *                          (master-token principals only; other callers 403)
  *   /                       static web/dist (dashboard)
  *
- * The raw request body is always captured first (as a string) so the invoke
- * pipeline can hand it to modules and sign it for HMAC auth before anything
- * else reads the stream.
+ * The raw request body is always captured first, before anything else reads
+ * the stream, as a Buffer of the exact client bytes (rule 6) — modules get
+ * it via ctx.body.raw, generic HMAC auth signs these bytes, and replay
+ * resends them. Bodies over MAX_BODY_BYTES are answered 413 up front.
  */
 
 const fs = require('fs');
@@ -25,6 +26,7 @@ const express = require('express');
 const discover = require('./discover');
 const { createGenericAuth } = require('./generic-auth');
 const { buildContext } = require('./normalize');
+const { BodyTooLargeError, toBuffer } = require('./raw-body');
 const db = require('./db');
 const { listCalls } = db;
 const apiTokens = require('./api-tokens');
@@ -33,11 +35,50 @@ const { replayCall } = require('./replay');
 
 const WEB_DIST = path.join(__dirname, '..', 'web', 'dist');
 
+// Unbounded body capture is a memory-exhaustion DoS: any unauthenticated
+// client could stream gigabytes into /webhook/<anything>. Bodies are capped
+// (Content-Length pre-check + per-chunk accounting for chunked requests) and
+// oversized requests are answered 413 BEFORE the module or auth ever sees
+// them. MAX_BODY_BYTES is read per request, like config.json.
+const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+
+function maxBodyBytes() {
+  const n = Number(process.env.MAX_BODY_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_BODY_BYTES;
+}
+
+/**
+ * Capture the raw request body as a Buffer — the EXACT bytes the client sent
+ * (rule 6; a string would lossily transcode non-UTF-8 payloads). Rejects with
+ * BodyTooLargeError as soon as the accumulated size crosses the cap.
+ *
+ * Manual 'data' listeners, not for-await: throwing out of a stream's async
+ * iterator destroys the stream (and its socket), which swallows the 413 the
+ * dispatcher then tries to write. On overflow we PAUSE the stream — the
+ * socket stays open, the 413 flushes, and the dispatcher tears the request
+ * down after the response finishes.
+ */
 async function captureRawBody(req) {
   if (req._rawBody !== undefined) return req._rawBody;
+  const limit = maxBodyBytes();
+  const declared = Number(req.headers && req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > limit) throw new BodyTooLargeError(limit);
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  const raw = Buffer.concat(chunks).toString('utf8');
+  let total = 0;
+  const raw = await new Promise((resolve, reject) => {
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > limit) {
+        req.pause();
+        reject(new BodyTooLargeError(limit));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.once('end', () => resolve(Buffer.concat(chunks)));
+    req.once('aborted', () => reject(new Error('request aborted during body capture')));
+    req.once('error', reject);
+  });
   req._rawBody = raw;
   return raw;
 }
@@ -127,7 +168,17 @@ function createApp({ logger, genericAuth, port }) {
   app.use(
     '/webhook',
     async (req, res) => {
-      const name = decodeURIComponent(req.path.split('/').filter(Boolean)[0] || '');
+      // decodeURIComponent throws on malformed percent-encoding (e.g.
+      // "/webhook/%"). This middleware is async and Express 4 does not catch
+      // rejected promises — an unguarded throw is an unhandled rejection that
+      // kills the process pre-auth, so decode defensively and answer 400.
+      let name;
+      try {
+        name = decodeURIComponent(req.path.split('/').filter(Boolean)[0] || '');
+      } catch {
+        res.status(400).json({ error: 'malformed percent-encoding in path' });
+        return;
+      }
       if (!name) {
         res.status(400).json({ error: 'expected /webhook/<name>' });
         return;
@@ -139,6 +190,21 @@ function createApp({ logger, genericAuth, port }) {
         const ctx = buildContext(raw, req, name);
         await invoke({ req, res, webhookName: name, rawBody: raw, ctx, db, logger, discover, genericAuth });
       } catch (e) {
+        if (e instanceof BodyTooLargeError) {
+          logger.warn(`webhook ${name}: ${e.message} → 413`);
+          // Tear the upload down only AFTER the 413 has been fully flushed,
+          // and GRACEFULLY: req.destroy() sends TCP RST, which discards the
+          // just-sent response from the client's receive buffer when it is
+          // still mid-upload. socket.end() sends FIN so the 413 is delivered;
+          // a timer handles clients that linger without reading it.
+          res.setHeader('connection', 'close');
+          res.once('finish', () => {
+            req.socket.end();
+            setTimeout(() => req.socket.destroy(), 5000).unref();
+          });
+          res.status(413).json({ error: `request body exceeds ${e.limit} bytes (MAX_BODY_BYTES)` });
+          return;
+        }
         logger.error(`webhook dispatch error: ${e.stack || e.message}`);
         if (!res.headersSent) res.status(500).end('internal error');
       }

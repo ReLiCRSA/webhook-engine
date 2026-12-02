@@ -46,9 +46,16 @@ VALIDATION.md) — keep this file module-agnostic.
    `recordWebhookCall(ctx, status, auth, durationMs)` *after* the response
    ends. Recording errors are logged, never thrown into the request path.
 6. **Capture the raw body before anything reads the stream** (see
-   `captureRawBody` in `src/app.js`). `ctx.body.raw` must be the exact bytes
-   sent by the client — HMAC auth signs them, and the parsed views
-   (`url`/`post`/`json`) must describe that same body.
+   `captureRawBody` in `src/app.js`). `ctx.body.raw` is a **Buffer** holding the
+   exact bytes sent by the client — HMAC auth signs them, the parsed views
+   (`url`/`post`/`json`) must describe that same body, and replays resend them.
+   Captures are capped by `MAX_BODY_BYTES` (default 1 MiB) → 413, before
+   auth/module code runs; on overflow the request stream is paused (never
+   destroyed mid-response — RST would eat the flushed 413). Persistence tags
+   the representation: `body.raw` only when UTF-8-exact, `body.rawB64`
+   (base64) for binary bytes — `serializeRawBytes`/`storedRawBytes` in
+   `src/raw-body.js` own that contract; no component may UTF-8-transcode
+   raw bytes.
 7. **Never store secrets verbatim.** `Authorization` is redacted before
    persistence (`redactAuthorization` in `src/db.js`). Any new header stored
    for logging must be checked for secret material first. Db-managed API

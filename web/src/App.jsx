@@ -268,7 +268,7 @@ export default function App() {
               </td>
               <td>{r.auth}</td>
               <td>{r.durationMs ?? '—'}</td>
-              <td>{r.body ? String(r.body.raw || '').length : 0}</td>
+              <td>{r.body ? (typeof r.body.rawB64 === 'string' ? Math.floor((r.body.rawB64.length * 3) / 4) : String(r.body.raw || '').length) : 0}</td>
               <td className="actions">
                 <button
                   className="view-btn"

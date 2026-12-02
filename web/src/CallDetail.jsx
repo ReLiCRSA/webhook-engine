@@ -23,7 +23,8 @@ export default function CallDetail({ row, onClose }) {
   }, [onClose]);
 
   const body = row.body || {};
-  const raw = typeof body.raw === 'string' ? body.raw : '';
+  // Text bodies store raw; binary payloads store base64 in rawB64 (src/raw-body.js).
+  const raw = typeof body.raw === 'string' ? body.raw : typeof body.rawB64 === 'string' ? body.rawB64 : '';
   const parsed = body.json !== null && body.json !== undefined ? body.json : tryParseJson(raw);
   const formViews = { ...(hasKeys(body.url) ? body.url : {}), ...(hasKeys(body.post) ? body.post : {}) };
   const statusCls = `status s${String(row.status).startsWith('2') ? '2' : String(row.status).startsWith('4') ? '4' : '5'}`;

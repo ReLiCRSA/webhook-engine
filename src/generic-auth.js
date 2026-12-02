@@ -44,8 +44,14 @@ function parseMode(raw) {
     .filter((s) => ['bearer', 'hmac'].includes(s));
 }
 
+/**
+ * HMAC-SHA256 over the EXACT body bytes (rule 6). A Buffer signs verbatim;
+ * a string is taken as UTF-8 text. Forcing utf8 on a mangled string would
+ * sign bytes the client never sent — that is what Buffer capture prevents.
+ */
 function checksum(body, key) {
-  return crypto.createHmac('sha256', key).update(body, 'utf8').digest('hex');
+  const data = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8');
+  return crypto.createHmac('sha256', key).update(data).digest('hex');
 }
 
 class GenericAuth {

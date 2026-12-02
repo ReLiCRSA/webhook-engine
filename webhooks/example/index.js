@@ -47,7 +47,9 @@ module.exports = {
         url: ctx.body.url,
         post: ctx.body.post,
         json: ctx.body.json,
-        raw: ctx.body.raw,
+        // ctx.body.raw is a Buffer of the exact request bytes (rule 6);
+        // decode for the JSON reply — this demo endpoint only ever serves text.
+        raw: Buffer.isBuffer(ctx.body.raw) ? ctx.body.raw.toString('utf8') : ctx.body.raw,
       },
     });
   },

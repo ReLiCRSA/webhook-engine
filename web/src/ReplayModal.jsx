@@ -78,7 +78,7 @@ export default function ReplayModal({ result, onClose }) {
             {hasKeys(call.query) && <TreeSection title={`query params (${Object.keys(call.query).length})`} value={call.query} />}
             <BodyView
               title="replayed request body"
-              raw={call.body && typeof call.body.raw === 'string' ? call.body.raw : ''}
+              raw={call.body && typeof call.body.raw === 'string' ? call.body.raw : call.body && typeof call.body.rawB64 === 'string' ? call.body.rawB64 : ''}
               parsed={call.body && call.body.json != null ? call.body.json : null}
             />
           </>

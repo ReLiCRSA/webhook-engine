@@ -64,7 +64,7 @@ function wrapResponse(res) {
  * @param {import('express').Request} opts.req
  * @param {import('express').Response} opts.res
  * @param {string} opts.webhookName requested name (request path segment)
- * @param {string} opts.rawBody exact request body bytes (string, captured upstream)
+ * @param {Buffer} opts.rawBody exact request body bytes (Buffer, captured upstream)
  * @param {object} opts.ctx normalized context (see normalize.buildContext)
  * @param {import('./db')} opts.db
  * @param {import('./logger')} opts.logger

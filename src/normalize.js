@@ -18,13 +18,16 @@
  *       url:  {...} | {},        // parsed application/x-www-form-urlencoded
  *       post: {...} | {},        // parsed multipart/form-data (multipart-parser)
  *       json: {...} | null,      // parsed application/json body
- *       raw:  string             // exact bytes the client sent (string)
+ *       raw:  Buffer             // the EXACT bytes the client sent (rule 6).
+ *                                // text bodies: raw.toString('utf8')
  *     }
  *   }
  *
  * The raw body is captured BEFORE any middleware or module reads req, so
  * HMAC-SHA256 over the exact bytes works and the parsed views stay in sync.
  */
+
+const { toBuffer } = require('./raw-body');
 
 /**
  * Parse application/x-www-form-urlencoded body text. Repeated keys become
@@ -57,7 +60,9 @@ function multipartParser() {
 
 /**
  * Build the normalized context.
- * @param {string} rawBody exact request body bytes (captured upstream)
+ * @param {Buffer|string} rawBody exact request body bytes (captured upstream);
+ *        a Buffer preserves non-UTF-8 payloads exactly — legacy string input
+ *        is tolerated and treated as UTF-8 text.
  * @param {import('express').Request} req
  * @param {string} webhook webhook directory name, or requested name for unknown routes
  */
@@ -76,12 +81,13 @@ function buildContext(rawBody, req, webhook) {
     url: {},
     post: {},
     json: null,
-    raw: rawBody,
+    raw: toBuffer(rawBody), // exact bytes (Buffer); never a lossy string
   };
+  const rawText = body.raw.toString('utf8');
 
   const contentType = String(req.headers['content-type'] || '');
-  if (contentType.includes('application/x-www-form-urlencoded') || (method !== 'GET' && !contentType && rawBody)) {
-    body.url = parseForm(rawBody);
+  if (contentType.includes('application/x-www-form-urlencoded') || (method !== 'GET' && !contentType && body.raw.length > 0)) {
+    body.url = parseForm(rawText);
   }
   if (contentType.includes('multipart/form-data')) {
     const parser = multipartParser();
@@ -91,20 +97,16 @@ function buildContext(rawBody, req, webhook) {
       else if (Array.isArray(body.post[name])) body.post[name].push(String(field.value));
       else body.post[name] = [body.post[name], String(field.value)];
     });
-    parser.write(rawBuffer(rawBody)).on('error', (e) => {
+    parser.write(body.raw).on('error', (e) => {
       // multipart parse failure is non-fatal; the raw body is still available
       console.error(`[normalize] multipart parse failed: ${e.message}`);
     });
   }
   if (contentType.includes('application/json')) {
-    body.json = parseJson(rawBody);
+    body.json = parseJson(rawText);
   }
 
   return { webhook, headers, method, path: fullPath, query, body };
-}
-
-function rawBuffer(str) {
-  return typeof str === 'string' ? Buffer.from(str, 'utf8') : str;
 }
 
 module.exports = { buildContext, parseJson };

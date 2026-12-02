@@ -80,6 +80,7 @@ All config comes from the environment (loaded from `.env`):
 | `AUTH_BEARER_TOKEN`   | —                                   | **Master** token for `Authorization: Bearer <token>` (bearer mode). It authenticates everything and is the only credential allowed to manage the db-managed bearer tokens (see “API bearer tokens” below); the master itself is never stored in the database. |
 | `AUTH_HMAC_SECRETS`   | —                                   | Comma-separated secrets for `X-Signature` (hmac mode). The header must equal `HMAC-SHA256(rawBody, secret)` hex for **at least one** configured secret — multiple secrets enable rotation (old secrets stay valid until removed from the list). |
 | `DISABLE_TEST_WEBHOOKS` | empty (tests served)              | `true`/`1`/`yes` stops the built-in test webhooks (`example`, `open`, `gated`) from being discovered: requests to them 404 like unknown webhooks (`auth=denied` rows) and they vanish from the startup log and `GET /api/webhooks`. Re-read per request — flip it without a restart under nodemon. |
+| `MAX_BODY_BYTES`      | `1048576` (1 MiB)                   | Raw body cap for every request. Content-Length over the cap is rejected without reading the body; chunked uploads stop at the cap mid-stream. Answer is **413** and the module/auth chain never runs. Re-read per request. |
 
 Notes:
 
@@ -145,14 +146,16 @@ ctx = {
     url:  { … },           // application/x-www-form-urlencoded; {} when not sent
     post: { … },           // multipart/form-data (multipart-parser); {} when not sent
     json: { … } | null,    // application/json body; null when not sent
-    raw:  "exact bytes"    // raw body string, what the client actually sent —
-                           // sign this for HMAC verification
+    raw:  Buffer           // the EXACT bytes the client sent (rule 6) — sign
+                           // this for HMAC verification; text: raw.toString('utf8')
   }
 }
 ```
 
-The raw body is captured **before** anything else reads the stream, so the
-parsed views and `body.raw` always describe the same bytes.
+The raw body is captured **before** anything else reads the stream, as a
+Buffer, so the parsed views and `body.raw` always describe the same bytes.
+Bodies larger than `MAX_BODY_BYTES` (default 1 MiB) are answered **413**
+before auth or the module ever run.
 
 `req`/`res` are the original Express objects, available for edge cases.
 
@@ -247,7 +250,7 @@ automatically.
 
 ```
 /webhook/<name>/<any path>            (any method)
-  ↓ capture raw body (always, first)
+  ↓ capture raw body (always, first; Buffer of exact bytes, capped by MAX_BODY_BYTES → 413)
   ↓ buildContext(raw, req, name)
   ↓ auth chain (module → generic-if-opted-in → open)     401 on deny, 404 if unknown
   ↓ handler(ctx, req, res)                       module writes the response
@@ -262,10 +265,26 @@ failure **and** unknown-webhook 404s).
 ## Call log
 
 Every webhook call is stored in `webhook_calls` (Prisma model `WebhookCall`):
-id, webhook, method, path, query, headers, body (url/post/json/raw), status,
+id, webhook, method, path, query, headers, body (url/post/json/raw — or
+rawB64 for binary payloads, see “Body byte fidelity” below), status,
 auth, durationMs, replayedFromId (set when the call was created by replaying
 another call — see “Replay” below), createdAt. Auth failures and unknown
 webhooks are included.
+
+### Body byte fidelity
+
+The captured body is a Buffer of the client's exact bytes end to end
+(capture → HMAC → module → record → replay), so a signature always covers
+what was actually sent and a replay resends those same bytes (`Content-Length`
+recomputed from them). In the JSON `body` column (`src/raw-body.js`):
+
+- `raw` — the body text, stored only when the bytes round-trip exactly
+  through UTF-8 (text bodies: JSON, forms, XML…).
+- `rawB64` — base64 of the exact bytes, stored instead for binary payloads;
+  `raw` is then absent.
+
+Text bodies therefore look the same in the dashboard as they always did;
+binary bodies show their base64 in the body tree.
 
 Header handling: only `authorization`, `x-signature`, `content-type`,
 `user-agent`, `x-forwarded-for` and other `x-*` headers are stored; the
@@ -366,8 +385,11 @@ Known limitations:
 - Headers outside the log allowlist were never stored, so they cannot be
   replayed (the stored `Authorization` is a redaction placeholder and the
   stored `X-Signature` is replaced with a fresh one).
-- `body.raw` is stored as a UTF-8 string: text bodies (JSON, forms) replay
-  byte-exact; binary/multipart payloads are not guaranteed byte-identical.
+- Stored bodies replay byte-exact: text payloads are stored as UTF-8 only
+  when the capture guaranteed an exact round-trip, and binary payloads are
+  stored base64-tagged (`body.rawB64`) and replayed from those exact bytes.
+  Rows recorded before this change may have UTF-8-mangled `raw` values —
+  they replay as well as the mangling allows, no better.
 - Module-level `auth(ctx)` schemes the engine can't reproduce (API-key
   lookups, IP allowlists, provider signatures) simply see the replay as any
   other request — typically 401, recorded honestly as `auth=denied`.

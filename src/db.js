@@ -11,6 +11,7 @@
  */
 
 const { PrismaClient, Prisma } = require('@prisma/client');
+const { serializeRawBytes } = require('./raw-body');
 
 let client;
 
@@ -63,7 +64,9 @@ async function recordWebhookCall(ctx, status, auth, durationMs) {
         path: ctx.path,
         query: ctx.query && Object.keys(ctx.query).length ? ctx.query : null,
         headers: sanitizeHeaders(ctx.headers),
-        body: ctx.body ? { url: ctx.body.url, post: ctx.body.post, json: ctx.body.json, raw: ctx.body.raw } : null,
+        // body.raw is stored text-exact when the bytes are valid UTF-8, base64
+        // (rawB64) otherwise — see src/raw-body.js, rule 6 byte fidelity.
+        body: ctx.body ? { url: ctx.body.url, post: ctx.body.post, json: ctx.body.json, ...serializeRawBytes(ctx.body.raw) } : null,
         status,
         auth,
         durationMs,
