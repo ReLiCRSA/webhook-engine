@@ -20,7 +20,7 @@
     "web:build": "npm --prefix web run build"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "dependencies": {
     "@prisma/client": "^5.22.0",

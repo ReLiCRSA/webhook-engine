@@ -84,7 +84,8 @@ VALIDATION.md) — keep this file module-agnostic.
     `/` and is checked for existence at `createApp` time — rebuild with
     `npm run web:build` **and restart the engine** after frontend changes.
     Dev workflow: `npm run web:dev` (Vite on 5173, proxies `/api` → 3000).
-11. **Node version:** repo runs on Node 26. Avoid deprecated stdlib APIs
+11. **Node version:** repo runs on Node **22+** (`engines: ">=22"` — `node --test` glob patterns
+    need ≥21; Node 26 is what production hosts run). Avoid deprecated stdlib APIs
     (e.g. `url.parse` for form data — use `URLSearchParams`/`querystring`).
 12. **npm install scripts** are gated by `allowScripts`; approve only
     reviewed packages. Approvals for a package must run from the directory

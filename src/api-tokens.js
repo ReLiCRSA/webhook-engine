@@ -23,7 +23,19 @@
 
 const crypto = require('crypto');
 
-const { getPrisma } = require('./db');
+// ./db is required LAZILY (defaultGetDb): this module's logic — and its unit
+// suite against a fake Prisma client — must load with @prisma/client absent
+// (AGENTS.md npm-test contract). Only the process-wide store ever touches db.
+function defaultGetDb() {
+  return require('./db').getPrisma();
+}
+
+// Scoped logger, created lazily so unit tests importing this module stay quiet.
+let _log;
+function tokenLog() {
+  if (!_log) _log = require('./logger').createLogger({ level: process.env.LOG_LEVEL || 'info' }).child('api-tokens');
+  return _log;
+}
 
 const TOKEN_PREFIX = 'whk_';
 const RANDOM_BYTES = 24; // → 32 base64url chars (192 bits of entropy)
@@ -127,7 +139,7 @@ function mapToken(row) {
  * store are unit-testable without a database (npm test contract).
  */
 class ApiTokenStore {
-  constructor(getDb = getPrisma) {
+  constructor(getDb = defaultGetDb) {
     this._getDb = getDb;
     this._lastTouch = new Map(); // tokenId -> epoch ms of last lastUsedAt write
   }
@@ -180,8 +192,9 @@ class ApiTokenStore {
       // Indexed exact lookup on the hash — the presented token never touches SQL.
       row = await this._getDb().apiToken.findUnique({ where: { tokenHash: hashToken(plaintext) } });
     } catch (e) {
-      // Same posture as recordWebhookCall: log, never throw into the request.
-      console.error(`[api-tokens] token lookup failed (db down?): ${e.message}`);
+      // Same posture as recordWebhookCall: log (scoped logger, rule 8), never
+      // throw into the request.
+      tokenLog().error(`token lookup failed (db down?): ${e.message}`);
       return null;
     }
     if (!row) return null;
@@ -196,9 +209,11 @@ class ApiTokenStore {
     const n = Number(id);
     const last = this._lastTouch.get(n);
     if (last !== undefined && now - last < USAGE_TOUCH_INTERVAL_MS) return;
-    this._lastTouch.set(n, now);
     Promise.resolve()
       .then(() => this._getDb().apiToken.update({ where: { id: BigInt(n) }, data: { lastUsedAt: new Date(now) } }))
+      // Commit the throttle stamp only on success — a failed write must not
+      // suppress retries for the whole interval.
+      .then(() => { this._lastTouch.set(n, now); })
       .catch(() => { /* cosmetic — the row simply keeps its older marker */ });
   }
 }

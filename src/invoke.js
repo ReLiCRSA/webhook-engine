@@ -7,8 +7,10 @@
  *
  * - The response object is wrapped so the engine observes the status code and
  *   total duration without taking control of the reply away from the module.
- * - A safety-net timer writes a 500 if the handler neither responds nor throws
- *   within HANDLER_TIMEOUT_MS; the call is still recorded.
+ * - A safety-net timer ends a response that is still open after
+ *   HANDLER_TIMEOUT_MS: a JSON 500 when nothing was sent yet, a clean end of
+ *   the partial stream when headers are already out. Handlers MAY answer
+ *   asynchronously after returning — nothing else finalizes the response.
  * - Auth failures short-circuit with 401 (auth=denied); unknown webhook names
  *   404 (recorded with the requested name).
  */
@@ -20,7 +22,9 @@ const HANDLER_TIMEOUT_MS = 30_000;
  * send, json, or the safety timer) actually ends the response.
  */
 function wrapResponse(res) {
-  const state = { ended: false, statusCode: 500, onEnd: null };
+  // Default to the status the client will actually see for plain res.end()
+  // (Express reports 200 until status()/writeHead says otherwise) — not 500.
+  const state = { ended: false, statusCode: res.statusCode || 200, onEnd: null };
 
   const settle = () => {
     if (state.ended) return;
@@ -70,8 +74,10 @@ function wrapResponse(res) {
  * @param {import('./logger')} opts.logger
  * @param {import('./discover')} opts.discover
  * @param {import('./generic-auth').GenericAuth|null} opts.genericAuth
+ * @param {number} [opts.handlerTimeoutMs] safety-net cutoff (default HANDLER_TIMEOUT_MS; tests shorten it)
  */
-async function invoke({ req, res, webhookName, rawBody, ctx, db, logger, discover, genericAuth }) {
+async function invoke({ req, res, webhookName, rawBody, ctx, db, logger, discover, genericAuth, handlerTimeoutMs }) {
+  const timeoutMs = Number(handlerTimeoutMs) > 0 ? Number(handlerTimeoutMs) : HANDLER_TIMEOUT_MS;
   const started = Date.now();
   const child = logger.child(`webhook:${webhookName}`);
 
@@ -167,22 +173,30 @@ async function invoke({ req, res, webhookName, rawBody, ctx, db, logger, discove
     return;
   }
 
-  // Safety net: end the response with 500 if the handler never answers.
-  let safetyArmed = true;
+  // Safety net (rule 2): the ONLY hard cutoff. A handler is allowed to answer
+  // asynchronously — returning before the reply is written is fine, the
+  // response stays open until the module writes it or HANDLER_TIMEOUT_MS
+  // passes. (An earlier 50 ms "grace finalizer" contradicted this and killed
+  // legitimate slow-async handlers; it is gone for good.)
   const safetyTimer = setTimeout(() => {
-    safetyArmed = false;
     if (!done && res.writableEnded === false) {
-      child.error(`handler did not end the response within ${HANDLER_TIMEOUT_MS}ms — writing 500`);
-      res.status(500).json({ error: 'handler timeout' }); // wrapped write calls finish()
+      child.error(`handler did not end the response within ${timeoutMs}ms — closing it`);
+      if (res.headersSent) {
+        // Partial stream already on the wire: end it cleanly. Writing a JSON
+        // 500 here would append garbage to a response already in flight.
+        res.end();
+      } else {
+        res.status(500).json({ error: 'handler timeout' }); // wrapped write calls finish()
+      }
     }
-  }, HANDLER_TIMEOUT_MS);
-  const originalEnd = res.end.bind(res);
-  res.end = (...args) => {
-    if (safetyArmed) {
-      safetyArmed = false;
-      clearTimeout(safetyTimer);
-    }
-    return originalEnd(...args);
+  }, timeoutMs);
+
+  // Any settle (module reply, error write, safety timer) disarms the timer —
+  // wrapResponse.settle calls onEnd.
+  const firstOnEnd = state.onEnd;
+  state.onEnd = (statusCode) => {
+    clearTimeout(safetyTimer);
+    if (firstOnEnd) firstOnEnd(statusCode);
   };
 
   try {
@@ -190,18 +204,10 @@ async function invoke({ req, res, webhookName, rawBody, ctx, db, logger, discove
   } catch (e) {
     child.error(`handler threw: ${e.stack || e.message}`);
     if (res.writableEnded === false) {
-      res.status(500).json({ error: 'internal error' });
+      if (res.headersSent) res.end();
+      else res.status(500).json({ error: 'internal error' });
     }
   }
-
-  // Short grace period for handlers that end the async; then finalize so the
-  // connection never hangs open.
-  setTimeout(() => {
-    if (!done && res.writableEnded === false) {
-      child.warn('handler left response open — finalizing with 500');
-      res.status(500).json({ error: 'internal error' });
-    }
-  }, 50).unref();
 
   // Belt-and-braces: if the response already ended through a path the wrapper
   // did not observe (raw writeHead + end), make sure it was recorded.

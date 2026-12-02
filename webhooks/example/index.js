@@ -4,11 +4,16 @@
  * Example webhook module.
  *
  * Demonstrates MODULE-LEVEL AUTH: exporting `auth(ctx)` replaces the engine's
- * generic (env-configured) auth for this webhook. Here we happen to check the
- * same Bearer token the engine would check (read from env so the module stays
- * self-contained), but any logic works: IP allowlists, API keys, OAuth,
- * signature checks against ctx.body.raw, database lookups via the Prisma
- * client (see src/db.js getPrisma()), ...
+ * generic (env-configured) auth for this webhook. Any logic works: IP
+ * allowlists, API keys, OAuth, signature checks against ctx.body.raw (a
+ * Buffer of the exact request bytes), database lookups via the Prisma client
+ * (see src/db.js getPrisma()), ...
+ *
+ * Credentials (AGENTS.md rule 9): this module is its own credential file.
+ * The bearer token is read from webhooks/example/config.json ("bearerToken")
+ * FIRST and from the env var AUTH_BEARER_TOKEN only as a fallback. The value
+ * shipped in git is the documented dev default — edit it on the host, or
+ * keep it in env for deployments that keep secrets out of git.
  *
  * Exports:
  *   auth(ctx)     -> Promise<boolean>  (required here; absence = open unless
@@ -16,14 +21,24 @@
  *   handler(ctx, req, res)             -> write the response yourself
  */
 
+const crypto = require('crypto');
+
+function constEq(a, b) {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
 module.exports = {
-  // ctx: { webhook, headers, method, path, query, body: { url, post, json, raw } }
+  // ctx: { webhook, headers, method, path, query, config, body: { url, post, json, raw } }
   async auth(ctx) {
     const header = String(ctx.headers['authorization'] || '');
     const match = header.match(/^Bearer\s+(\S+)$/i);
-    const expected = process.env.AUTH_BEARER_TOKEN;
-    // In real life you'd compare with crypto.timingSafeEqual.
-    return !!match && !!expected && match[1] === expected;
+    if (!match) return false;
+    const expected = (ctx.config && ctx.config.bearerToken) || process.env.AUTH_BEARER_TOKEN;
+    if (!expected) return false; // no credential configured anywhere → deny
+    return constEq(match[1], expected);
   },
 
   async handler(ctx, req, res) {

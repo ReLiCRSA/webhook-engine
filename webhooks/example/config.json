@@ -1,5 +1,7 @@
 {
   "useGlobalAuth": false,
+  "bearerTokenComment": "this module's own credential (AGENTS.md rule 9): checked by auth(ctx) first, AUTH_BEARER_TOKEN is only the fallback. The value here is the documented dev default from .env.example — edit it on the host for anything real. Key name contains 'token', so GET /api/webhooks redacts it.",
+  "bearerToken": "dev-token-change-me",
   "settings": {
     "comment": "settings is this module's own namespace — the engine only reads useGlobalAuth; everything else in config.json is yours. config.json is re-read per request and handed to handler as ctx.config, so edits here change the reply without any restart.",
     "response": {
