@@ -70,7 +70,9 @@ VALIDATION.md) — keep this file module-agnostic.
 8. **Logger contract:** single-argument `log[level]("message")`, scopes via
    `logger.createLogger(...)` children. Keep the line format and the
    structured NDJSON shape of the logstash sink stable; sinks are selected by
-   `LOG_SINKS` (`stdout|file|logstash`).
+   `LOG_SINKS` (`stdout|file|logstash`). Line sinks escape control characters
+   (one record = one physical line): request-derived data must never be able
+   to forge log lines — never bypass `formatLine` to write raw text there.
 9. **config.json is re-read per request; index.js is cached.** Treat
    `webhooks/<name>/config.json` as a live config file (no restart to change
    auth mode); module restarts require a server restart (or nodemon). It is also

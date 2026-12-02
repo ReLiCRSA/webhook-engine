@@ -6,6 +6,10 @@
  * Line format (stdout / file sinks):
  *   2026-11-02T21:40:05.456Z [INFO ] [webhook:example] POST /webhook/example → 200 (12ms) auth=generic bytes_in=134
  *
+ * One record is always ONE physical line: control characters in scope or
+ * message (newline injection via request data, multi-line error stacks) are
+ * escaped (\t \n \r, \xNN, \uNNNN), never written raw.
+ *
  * Sinks are selected by LOG_SINKS (comma separated): stdout | file | logstash.
  * - stdout: plain lines on process.stdout.
  * - file:   append lines to LOG_FILE (directory is created if missing).
@@ -24,9 +28,29 @@ const path = require('path');
 
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
+/**
+ * Log-injection guard for the LINE-based sinks (stdout, file): a request
+ * carrying %0a in a webhook name (or any other control character reaching a
+ * log field) would otherwise forge lines in the log file. Every scope and
+ * message is escaped so one log record is always exactly one physical line;
+ * \t \n \r keep readable escapes, anything else (including ESC/ANSI and C1)
+ * renders as \xNN/\uNNNN. The logstash sink needs none of this — JSON.stringify
+ * already escapes control characters in the NDJSON stream.
+ */
+const NAMED_ESCAPES = { '\t': '\\t', '\n': '\\n', '\r': '\\r' };
+
+function escapeControl(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, (c) => {
+    const named = NAMED_ESCAPES[c];
+    if (named) return named;
+    const code = c.charCodeAt(0);
+    return code < 0x100 ? `\\x${code.toString(16).padStart(2, '0')}` : `\\u${code.toString(16).padStart(4, '0')}`;
+  });
+}
+
 function formatLine(record) {
   const tag = String(record.level).toUpperCase().padEnd(5);
-  return `${record.ts} [${tag}] [${record.scope}] ${record.message}`;
+  return `${record.ts} [${tag}] [${escapeControl(record.scope)}] ${escapeControl(record.message)}`;
 }
 
 class ConsoleSink {
@@ -158,4 +182,4 @@ function createLogger({ level = 'info', sinks = ['stdout'], file, logstashUrl, s
   return root;
 }
 
-module.exports = { createLogger, LEVELS, formatLine };
+module.exports = { createLogger, LEVELS, formatLine, escapeControl };
