@@ -85,12 +85,30 @@ async function captureRawBody(req) {
 
 /**
  * config.json may carry module secrets (webhook secrets, API tokens). The
- * dashboard API must never echo them: string values under keys that look
- * secret-bearing (secret/token/password/key/credential/signature…) are
- * replaced with '***'. Keys ending in Comment/Help are documentation-only
- * and pass through. Structure and non-secret settings stay visible.
+ * dashboard API must never echo them: string values under keys whose WORDS
+ * look secret-bearing (secret/token/key/credential/signature/password/
+ * authorization/…) are replaced with '***'. Word-split matching (kebab,
+ * snake_case and camelCase) keeps AGENTS.md rule 9's promise literally true:
+ * `key`, `clientKey`, `apiKey`, `signing_key` all mask, while words that
+ * merely contain those substrings do not false-positive (e.g. `monkey`,
+ * `keyspace` stay visible as non-credential settings). Keys ending in
+ * Comment/Help are documentation-only and pass through. Structure and
+ * non-secret settings stay visible.
  */
-const SECRET_KEY_RE = /(secret|token|password|passwd|credential|apikey|api_key|authorization|signature|access_key|private_key)/i;
+const SECRET_KEY_WORDS = new Set([
+  'secret', 'token', 'key', 'credential', 'credentials', 'signature',
+  'password', 'passwd', 'apikey', 'authorization', 'cert', 'certificate',
+]);
+
+function keyLooksSecret(key) {
+  const words = String(key)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((w) => w.toLowerCase());
+  return words.some((w) => SECRET_KEY_WORDS.has(w));
+}
 const DOC_KEY_RE = /(comment|help|note|description|instructions)$/i;
 
 function redactConfig(value, key = '') {
@@ -101,7 +119,7 @@ function redactConfig(value, key = '') {
     return out;
   }
   if (DOC_KEY_RE.test(key)) return value;
-  if (SECRET_KEY_RE.test(key) && value != null && value !== '') return '***';
+  if (keyLooksSecret(key) && value != null && value !== '') return '***';
   return value;
 }
 
@@ -232,10 +250,34 @@ function createApp({ logger, genericAuth, port }) {
 
   apiRouter.get('/calls', async (req, res) => {
     const { webhook, method, status, since, limit, offset } = req.query;
+    // Validate before Prisma sees them: junk filters answered 500 (NaN status
+    // made Prisma throw) or were silently ignored — the dashboard builds
+    // these query strings, so bad input is a 400, not a server error.
+    if (status !== undefined && !/^\d{3}$/.test(String(status))) {
+      res.status(400).json({ error: 'status must be a three-digit HTTP status code' });
+      return;
+    }
+    if (since !== undefined && Number.isNaN(Date.parse(String(since)))) {
+      res.status(400).json({ error: 'since must be a parseable date (e.g. 2026-12-01 or ISO 8601)' });
+      return;
+    }
+    if (limit !== undefined && !/^\d+$/.test(String(limit))) {
+      res.status(400).json({ error: 'limit must be a non-negative integer' });
+      return;
+    }
+    if (offset !== undefined && !/^\d+$/.test(String(offset))) {
+      res.status(400).json({ error: 'offset must be a non-negative integer' });
+      return;
+    }
     try {
       const result = await listCalls({ webhook, method, status, since, limit, offset });
       res.json({ total: result.total, limit: Number(limit) || 100, offset: Number(offset) || 0, rows: result.rows });
     } catch (e) {
+      if (db.isDbUnreachable(e)) {
+        logger.warn(`api /calls: database unavailable (${e.message})`);
+        res.status(503).json({ error: 'database unavailable' });
+        return;
+      }
       logger.error(`api /calls failed: ${e.message}`);
       res.status(500).json({ error: 'internal error' });
     }
@@ -374,4 +416,4 @@ function createApp({ logger, genericAuth, port }) {
   return { app, genericAuth, apiRouter };
 }
 
-module.exports = { createApp, captureRawBody, WEB_DIST };
+module.exports = { createApp, captureRawBody, redactConfig, keyLooksSecret, WEB_DIST };
